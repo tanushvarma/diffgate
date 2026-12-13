@@ -86,9 +86,36 @@ def _cmd_status_json() -> int:
     except Exception as e:  # noqa: BLE001 - exit 1 means "internal error, no JSON"
         print(f"diffgate status --json: internal error: {e!r}", file=sys.stderr)
         return 1
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    except OSError as e:  # e.g. BrokenPipeError when the reader went away
+        _discard_stdout()
+        try:
+            print(f"diffgate status --json: cannot write output: {e!r}", file=sys.stderr)
+        except OSError:
+            pass
+        return 1
     return 0
+
+
+def _discard_stdout() -> None:
+    """Point stdout at devnull so the interpreter's exit-time flush can't fail again.
+
+    Per the Python docs' SIGPIPE guidance; without it a broken pipe turns into an
+    "Exception ignored" traceback and exit status 120.
+    """
+    import os
+
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        return  # not backed by a real fd (e.g. replaced in tests); nothing to flush
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, fd)
+    finally:
+        os.close(devnull)
 
 
 def main(argv: list[str] | None = None) -> int:
