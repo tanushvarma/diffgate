@@ -93,6 +93,15 @@ class DiffgateDaemon:
         for writer in dead:
             self.subscribers.discard(writer)
 
+    def _status_reply(self) -> dict[str, Any]:
+        oldest = min((p.created_at for p in self.pending.values()), default=None)
+        return {
+            "type": "status",
+            "pending_count": len(self.pending),
+            "oldest_pending_created_at": oldest,
+            "subscribers": len(self.subscribers),
+        }
+
     def _snapshot(self) -> list[dict[str, Any]]:
         items = [p.to_dict() for p in self.pending.values()]
         items.extend(p.to_dict() for p in self.history)
@@ -226,6 +235,9 @@ class DiffgateDaemon:
                         }
                     )
                 )
+                await writer.drain()
+            elif mtype == "status":
+                writer.write(encode_msg(self._status_reply()))
                 await writer.drain()
             elif mtype == "submit":
                 await self._handle_submit(msg, reader, writer)
