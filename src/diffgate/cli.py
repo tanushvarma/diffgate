@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
+from typing import Any
 
-from diffgate.protocol import get_pending_count_path
+from diffgate.protocol import ProtocolRequestError, get_pending_count_path
+
+STATUS_SCHEMA_VERSION = 1
 
 
 def _cmd_status() -> None:
@@ -21,7 +25,73 @@ def _cmd_status() -> None:
         print(f"#[fg=#f7768e,bold]⚡ {count} {label}#[default] #[fg=#565f89]│ ", end="")
 
 
-def main() -> None:
+def format_status(result: dict[str, Any] | ProtocolRequestError, now: float) -> dict[str, Any]:
+    """Map a validated daemon status reply (or a request error) to the --json payload."""
+    payload: dict[str, Any] = {
+        "schema_version": STATUS_SCHEMA_VERSION,
+        "daemon": "up",
+        "error": None,
+        "pending_count": None,
+        "oldest_pending_age_seconds": None,
+        "oldest_pending_created_at": None,
+        "subscribers": None,
+    }
+    if isinstance(result, ProtocolRequestError):
+        code = result.code
+        payload["error"] = code
+        if code in ("socket_not_found", "connection_refused"):
+            # Pending Proposals die with the daemon, so nothing can be waiting.
+            payload["daemon"] = "down"
+            payload["pending_count"] = 0
+        elif code == "protocol_error":
+            payload["daemon"] = "protocol_error"
+        else:  # timeout | os_error
+            payload["daemon"] = "unresponsive"
+        return payload
+
+    count = result["pending_count"]
+    payload["pending_count"] = count
+    payload["subscribers"] = result["subscribers"]
+    if count > 0:
+        ts = result["oldest_pending_created_at"]
+        payload["oldest_pending_created_at"] = ts
+        payload["oldest_pending_age_seconds"] = round(max(0.0, now - ts), 3)
+    return payload
+
+
+def query_status(
+    socket_path: Path, *, timeout: float = 0.5, now: float | None = None
+) -> dict[str, Any]:
+    """Ask the live daemon for its status and return the --json payload."""
+    import time
+
+    from diffgate.protocol import request, validate_status_reply
+
+    result: dict[str, Any] | ProtocolRequestError
+    try:
+        result = validate_status_reply(request(socket_path, {"type": "status"}, timeout=timeout))
+    except ProtocolRequestError as e:
+        result = e
+    return format_status(result, time.time() if now is None else now)
+
+
+def _cmd_status_json() -> int:
+    try:
+        import json
+
+        from diffgate.protocol import get_socket_path
+
+        payload = query_status(get_socket_path())
+        line = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+    except Exception as e:  # noqa: BLE001 - exit 1 means "internal error, no JSON"
+        print(f"diffgate status --json: internal error: {e!r}", file=sys.stderr)
+        return 1
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="diffgate", description="Pre-edit review gate TUI")
     sub = parser.add_subparsers(dest="command")
 
@@ -29,12 +99,19 @@ def main() -> None:
     ui_p.add_argument("--repo", default=None, help="Current repository name for filtering")
 
     sub.add_parser("daemon", help="Run the background Unix-socket daemon")
-    sub.add_parser("status", help="Print tmux status-bar badge if edits are pending")
+    status_p = sub.add_parser("status", help="Print tmux status-bar badge if edits are pending")
+    status_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Query the live daemon and print one JSON line (exit 0 whenever JSON is printed)",
+    )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     cmd = args.command or "ui"
 
     if cmd == "status":
+        if args.json:
+            return _cmd_status_json()
         _cmd_status()
     elif cmd == "daemon":
         from diffgate.daemon import run_daemon
@@ -47,7 +124,8 @@ def main() -> None:
         if repo and "/" in repo:
             repo = Path(repo).name
         DiffgateApp(current_repo=repo).run()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
