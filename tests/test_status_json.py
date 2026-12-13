@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import shutil
@@ -984,3 +985,141 @@ def test_badge_fresh_interpreter_import_isolation(
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == expected
     assert proc.stderr == b"(0, [])"
+
+
+# --- review round 3 --------------------------------------------------------
+
+
+class _RefusingSocket(socket.socket):
+    def connect(self, address: object) -> None:
+        raise ConnectionRefusedError(111, "Connection refused")
+
+
+@pytest.mark.parametrize(
+    "stat_error",
+    [PermissionError(13, "Permission denied"), OSError(5, "Input/output error")],
+    ids=["permission-error", "generic-oserror"],
+)
+def test_refused_connect_with_unstatable_path_is_os_error(
+    short_dir: Path, monkeypatch, spawns: list, stat_error: OSError
+) -> None:
+    path = short_dir / "d.sock"
+    path.write_text("")  # exists, so the TUI's path check passes and the probe runs
+
+    armed: list[bool] = []
+
+    class ArmingRefusingSocket(_RefusingSocket):
+        def connect(self, address: object) -> None:
+            armed.append(True)  # fail only the stat that follows a refused connect
+            super().connect(address)
+
+    def failing_stat(p: object, *args: object, **kwargs: object) -> os.stat_result:
+        if armed and str(p) == str(path):
+            armed.clear()
+            raise stat_error
+        return real_stat(p, *args, **kwargs)
+
+    real_stat = os.stat
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", ArmingRefusingSocket)
+        m.setattr(protocol.os, "stat", failing_stat)
+        with pytest.raises(ProtocolRequestError) as ei:
+            request(path, {"type": "status"})
+        payload = cli.query_status(path)
+        probe = probe_daemon(path)
+        ensure_daemon_running(path)
+
+    assert ei.value.code == "os_error"
+    assert payload["daemon"] == "unresponsive"
+    assert payload["error"] == "os_error"
+    assert payload["pending_count"] is None
+    assert probe == "unknown"
+    assert spawns == []
+
+
+def test_refused_connect_with_vanished_path_stays_connection_refused(
+    short_dir: Path, monkeypatch
+) -> None:
+    path = short_dir / "gone.sock"
+
+    def vanished(p: object, *args: object, **kwargs: object) -> os.stat_result:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", _RefusingSocket)
+        m.setattr(protocol.os, "stat", vanished)
+        payload = cli.query_status(path)
+
+    assert payload["daemon"] == "down"
+    assert payload["error"] == "connection_refused"
+    assert payload["pending_count"] == 0
+
+
+def _closed_stream() -> io.StringIO:
+    stream = io.StringIO()
+    stream.close()
+    return stream
+
+
+@pytest.mark.parametrize(
+    "make_stdout", [_closed_stream, lambda: None], ids=["closed-stream", "stdout-none"]
+)
+def test_unusable_stdout_exits_1_without_traceback(
+    short_dir: Path, monkeypatch, capsys: pytest.CaptureFixture[str], make_stdout
+) -> None:
+    monkeypatch.setenv("DIFFGATE_SOCKET", str(short_dir / "missing.sock"))
+    with monkeypatch.context() as m:
+        m.setattr(sys, "stdout", make_stdout())
+        rc = cli.main(["status", "--json"])
+    assert rc == 1
+    assert "cannot write output" in capsys.readouterr().err
+
+
+class _BrokenFdStdout(_FailingStdout):
+    """A failing stdout backed by a real (harmless) temp-file fd, so cleanup tries dup2."""
+
+    def __init__(self, fd: int) -> None:
+        super().__init__("write")
+        self.fd = fd
+
+    def fileno(self) -> int:
+        return self.fd
+
+
+@pytest.mark.parametrize("fail", ["open", "dup2"])
+def test_devnull_cleanup_failure_still_exits_1(
+    tmp_path: Path, short_dir: Path, monkeypatch, capsys: pytest.CaptureFixture[str], fail: str
+) -> None:
+    monkeypatch.setenv("DIFFGATE_SOCKET", str(short_dir / "missing.sock"))
+    fd = os.open(tmp_path / "fake_stdout", os.O_WRONLY | os.O_CREAT)
+
+    def boom(*args: object, **kwargs: object) -> int:
+        raise OSError(24, "Too many open files")
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(sys, "stdout", _BrokenFdStdout(fd))
+            m.setattr(os, fail, boom)
+            rc = cli.main(["status", "--json"])
+    finally:
+        os.close(fd)
+    assert rc == 1
+    assert "cannot write output" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "setup", ["sys.stdout.close()", "sys.stdout = None"], ids=["closed", "none"]
+)
+def test_unusable_stdout_subprocess_exit_1_no_traceback(short_dir: Path, setup: str) -> None:
+    code = f"import sys\n{setup}\nfrom diffgate import cli\nraise SystemExit(cli.main(['status', '--json']))\n"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        env={**os.environ, "DIFFGATE_SOCKET": str(short_dir / "missing.sock")},
+        timeout=30,
+    )
+    assert proc.returncode == 1
+    assert b"Traceback" not in proc.stderr
+    assert b"Exception ignored" not in proc.stderr
+    assert b"cannot write output" in proc.stderr
