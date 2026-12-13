@@ -23,3 +23,7 @@ _Avoid_: inbox, list, buffer, backlog
 **Auto-Allow Rule**:
 A path pattern that bypasses the Queue and immediately grants an `Approved` Decision without human review.
 _Avoid_: ignore rule, whitelist, bypass, exclusion
+
+**Daemon state**:
+The liveness of the diffgate daemon as seen by a client querying its socket: `up` (replied with a valid status), `down` (no socket or nothing listening, so no Proposals can be pending), `unresponsive` (timed out or failed with an OS error), or `protocol_error` (answered with something that isn't a valid reply).
+_Avoid_: health, connection status, liveness

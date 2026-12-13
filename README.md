@@ -20,7 +20,18 @@ uv tool install .
 diffgate daemon &        # start the daemon
 diffgate ui              # open the review TUI
 diffgate status          # tmux status-bar badge when edits are pending
+diffgate status --json   # one JSON line with live daemon state, for scripts
 ```
+
+`diffgate status --json` queries the running daemon over its socket (0.5 s budget) and prints one compact line, for example:
+
+```json
+{"schema_version":1,"daemon":"up","error":null,"pending_count":2,"oldest_pending_age_seconds":41.207,"oldest_pending_created_at":1765500000.5,"subscribers":1}
+```
+
+- **Exit code:** `0` whenever JSON is printed, including when the daemon is down, so check the `daemon` field rather than the exit code. `1` means an internal error (stderr only, no JSON); `2` means bad arguments.
+- **`daemon`:** `up`, `down` (`pending_count` is `0`), `unresponsive` or `protocol_error` (`pending_count` is `null`). `error` is `null` when up, otherwise one of `socket_not_found`, `connection_refused`, `timeout`, `protocol_error`, `os_error`.
+- `subscribers` and both `oldest_pending_*` fields are `null` unless the daemon is up (the age fields also need at least one pending edit). New keys may be added without bumping `schema_version`; renames or removals bump it.
 
 Then register `diffgate-hook` as a `PreToolUse` hook for file-editing tools in your agent's settings.
 
