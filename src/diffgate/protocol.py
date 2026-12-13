@@ -99,14 +99,18 @@ class ProtocolRequestError(Exception):
         self.detail = detail
 
 
-def _exists_but_not_socket(path: Path | str) -> bool:
+def _refused_error_code(path: Path | str) -> str:
+    """Classify a refused connect: a real (stale) socket or vanished path is
+    connection_refused; a non-socket or an unstat-able path is os_error."""
     import stat
 
     try:
         mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return "connection_refused"  # path vanished between connect and stat
     except OSError:
-        return False
-    return not stat.S_ISSOCK(mode)
+        return "os_error"  # e.g. PermissionError: inconclusive, never "down"
+    return "connection_refused" if stat.S_ISSOCK(mode) else "os_error"
 
 
 def request(socket_path: Path | str, msg: dict[str, Any], timeout: float = 0.5) -> dict[str, Any]:
@@ -137,9 +141,8 @@ def request(socket_path: Path | str, msg: dict[str, Any], timeout: float = 0.5) 
             except ConnectionRefusedError as e:
                 # Linux reports ECONNREFUSED for a regular file or directory too;
                 # only a real (stale) socket file means "nothing is listening".
-                if _exists_but_not_socket(socket_path):
-                    raise ProtocolRequestError("os_error", f"not a socket: {e}") from e
-                raise ProtocolRequestError("connection_refused", str(e)) from e
+                code = _refused_error_code(socket_path)
+                raise ProtocolRequestError(code, str(e)) from e
             except TimeoutError as e:
                 raise ProtocolRequestError("timeout", "connect timed out") from e
 
