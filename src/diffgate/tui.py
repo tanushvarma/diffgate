@@ -6,7 +6,6 @@ import asyncio
 import difflib
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -22,23 +21,23 @@ from textual.widgets import Footer, Header, Input, ListItem, ListView, Static
 from diffgate.config import load_config
 from diffgate.gitscan import GitItem, load_commit_diff, scan_workspace_repos
 from diffgate.hook import find_repo_root
-from diffgate.protocol import Proposal, decode_msg, encode_msg, get_socket_path
+from diffgate.protocol import (
+    Proposal,
+    ProtocolRequestError,
+    decode_msg,
+    encode_msg,
+    get_socket_path,
+    request,
+)
 
 
 def _daemon_is_alive(socket_path: Path) -> bool:
     if not socket_path.exists():
         return False
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(1.0)
     try:
-        sock.connect(str(socket_path))
-        sock.sendall(encode_msg({"type": "ping"}))
-        data = sock.recv(4096)
-        return b"pong" in data
-    except OSError:
+        return request(socket_path, {"type": "ping"}, timeout=1.0).get("type") == "pong"
+    except ProtocolRequestError:
         return False
-    finally:
-        sock.close()
 
 
 def ensure_daemon_running(socket_path: Path) -> None:

@@ -74,3 +74,123 @@ def decode_msg(line: bytes | str) -> dict[str, Any]:
     if isinstance(line, bytes):
         line = line.decode("utf-8")
     return json.loads(line)
+
+
+# --- Synchronous request/reply client ---------------------------------------
+
+REQUEST_ERROR_CODES = (
+    "socket_not_found",
+    "connection_refused",
+    "timeout",
+    "protocol_error",
+    "os_error",
+)
+MAX_REPLY_BYTES = 64 * 1024
+
+
+class ProtocolRequestError(Exception):
+    """A one-shot daemon request failed; ``code`` is one of REQUEST_ERROR_CODES."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        if code not in REQUEST_ERROR_CODES:
+            raise ValueError(f"unknown request error code: {code!r}")
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+def request(socket_path: Path | str, msg: dict[str, Any], timeout: float = 0.5) -> dict[str, Any]:
+    """Send one message to the daemon and return its first reply line as a dict.
+
+    A single monotonic deadline of ``timeout`` seconds covers connect, send and
+    every recv. Raises ProtocolRequestError on any failure.
+    """
+    import socket
+    import time
+
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ProtocolRequestError("timeout", "deadline exceeded")
+        return left
+
+    buf = bytearray()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(remaining())
+            try:
+                sock.connect(str(socket_path))
+            except FileNotFoundError as e:
+                raise ProtocolRequestError("socket_not_found", str(e)) from e
+            except ConnectionRefusedError as e:
+                raise ProtocolRequestError("connection_refused", str(e)) from e
+            except TimeoutError as e:
+                raise ProtocolRequestError("timeout", "connect timed out") from e
+
+            try:
+                sock.settimeout(remaining())
+                sock.sendall(encode_msg(msg))
+                while b"\n" not in buf:
+                    if len(buf) > MAX_REPLY_BYTES:
+                        raise ProtocolRequestError("protocol_error", "reply line too long")
+                    sock.settimeout(remaining())
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        raise ProtocolRequestError("protocol_error", "EOF before newline")
+                    buf += chunk
+            except TimeoutError as e:
+                raise ProtocolRequestError("timeout", "send/recv timed out") from e
+            except (BrokenPipeError, ConnectionResetError) as e:
+                raise ProtocolRequestError("protocol_error", str(e)) from e
+    except ProtocolRequestError:
+        raise
+    except OSError as e:
+        raise ProtocolRequestError("os_error", str(e)) from e
+
+    line = bytes(buf).split(b"\n", 1)[0]
+    if len(line) > MAX_REPLY_BYTES:
+        raise ProtocolRequestError("protocol_error", "reply line too long")
+    try:
+        reply = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise ProtocolRequestError("protocol_error", f"undecodable reply: {e}") from e
+    if not isinstance(reply, dict):
+        raise ProtocolRequestError("protocol_error", "reply is not a JSON object")
+    return reply
+
+
+def _is_nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def validate_status_reply(reply: dict[str, Any]) -> dict[str, Any]:
+    """Strictly validate a daemon ``status`` reply; raise protocol_error otherwise."""
+    import math
+
+    def bad(why: str) -> ProtocolRequestError:
+        return ProtocolRequestError("protocol_error", f"invalid status reply: {why}")
+
+    if reply.get("type") != "status":
+        raise bad("type is not 'status'")
+    count = reply.get("pending_count")
+    subs = reply.get("subscribers")
+    ts = reply.get("oldest_pending_created_at")
+    if not _is_nonneg_int(count):
+        raise bad("pending_count must be a non-negative int")
+    if not _is_nonneg_int(subs):
+        raise bad("subscribers must be a non-negative int")
+    if count == 0:
+        if ts is not None:
+            raise bad("oldest_pending_created_at must be null when nothing is pending")
+    else:
+        if ts is None or isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            raise bad("oldest_pending_created_at must be a number when pending > 0")
+        try:
+            finite = math.isfinite(ts)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise bad("oldest_pending_created_at must be finite")
+    return reply
