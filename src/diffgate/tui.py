@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -30,18 +30,34 @@ from diffgate.protocol import (
     request,
 )
 
+DaemonProbe = Literal["alive", "absent", "unknown"]
+
+
+def probe_daemon(socket_path: Path) -> DaemonProbe:
+    """Classify the daemon as alive, confirmed absent, or unknown.
+
+    Only "absent" (no socket file, socket_not_found, connection_refused) justifies
+    starting a new daemon. A timeout, protocol_error or os_error means something
+    is there but misbehaving, so it is "unknown" and must not be replaced.
+    """
+    if not socket_path.exists():
+        return "absent"
+    try:
+        reply = request(socket_path, {"type": "ping"}, timeout=1.0)
+    except ProtocolRequestError as e:
+        if e.code in ("socket_not_found", "connection_refused"):
+            return "absent"
+        return "unknown"
+    return "alive" if reply.get("type") == "pong" else "unknown"
+
 
 def _daemon_is_alive(socket_path: Path) -> bool:
-    if not socket_path.exists():
-        return False
-    try:
-        return request(socket_path, {"type": "ping"}, timeout=1.0).get("type") == "pong"
-    except ProtocolRequestError:
-        return False
+    return probe_daemon(socket_path) == "alive"
 
 
 def ensure_daemon_running(socket_path: Path) -> None:
-    if _daemon_is_alive(socket_path):
+    """Start a daemon only when one is confirmed absent; never replace a live or stuck one."""
+    if probe_daemon(socket_path) != "absent":
         return
     subprocess.Popen(
         [sys.executable, "-m", "diffgate.cli", "daemon"],
