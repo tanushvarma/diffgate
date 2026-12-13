@@ -17,6 +17,7 @@ from diffgate.protocol import (
     get_history_path,
     get_pending_count_path,
     get_socket_path,
+    is_finite_number,
 )
 
 
@@ -136,6 +137,21 @@ class DiffgateDaemon:
             )
         return True
 
+    @staticmethod
+    def _parse_submitted_proposal(msg: dict[str, Any]) -> Proposal:
+        """Build a Proposal from a submit message; ValueError if it is malformed.
+
+        _handle_client treats ValueError as a malformed message and closes the
+        connection without a reply, so nothing invalid ever enters self.pending.
+        """
+        try:
+            proposal = Proposal.from_dict(msg["proposal"])
+        except (KeyError, TypeError) as e:
+            raise ValueError(f"malformed proposal: {e}") from e
+        if not is_finite_number(proposal.created_at):
+            raise ValueError("proposal created_at must be a finite number")
+        return proposal
+
     async def _handle_submit(
         self, msg: dict[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -144,7 +160,7 @@ class DiffgateDaemon:
             await writer.drain()
             return
 
-        proposal = Proposal.from_dict(msg["proposal"])
+        proposal = self._parse_submitted_proposal(msg)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self.pending[proposal.id] = proposal
