@@ -99,6 +99,16 @@ class ProtocolRequestError(Exception):
         self.detail = detail
 
 
+def _exists_but_not_socket(path: Path | str) -> bool:
+    import stat
+
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return not stat.S_ISSOCK(mode)
+
+
 def request(socket_path: Path | str, msg: dict[str, Any], timeout: float = 0.5) -> dict[str, Any]:
     """Send one message to the daemon and return its first reply line as a dict.
 
@@ -125,13 +135,18 @@ def request(socket_path: Path | str, msg: dict[str, Any], timeout: float = 0.5) 
             except FileNotFoundError as e:
                 raise ProtocolRequestError("socket_not_found", str(e)) from e
             except ConnectionRefusedError as e:
+                # Linux reports ECONNREFUSED for a regular file or directory too;
+                # only a real (stale) socket file means "nothing is listening".
+                if _exists_but_not_socket(socket_path):
+                    raise ProtocolRequestError("os_error", f"not a socket: {e}") from e
                 raise ProtocolRequestError("connection_refused", str(e)) from e
             except TimeoutError as e:
                 raise ProtocolRequestError("timeout", "connect timed out") from e
 
             try:
+                payload = encode_msg(msg)
                 sock.settimeout(remaining())
-                sock.sendall(encode_msg(msg))
+                sock.sendall(payload)
                 while b"\n" not in buf:
                     if len(buf) > MAX_REPLY_BYTES:
                         raise ProtocolRequestError("protocol_error", "reply line too long")
@@ -167,13 +182,14 @@ def _is_nonneg_int(value: Any) -> bool:
 
 def validate_status_reply(reply: dict[str, Any]) -> dict[str, Any]:
     """Strictly validate a daemon ``status`` reply; raise protocol_error otherwise."""
-    import math
-
     def bad(why: str) -> ProtocolRequestError:
         return ProtocolRequestError("protocol_error", f"invalid status reply: {why}")
 
     if reply.get("type") != "status":
         raise bad("type is not 'status'")
+    for key in ("pending_count", "oldest_pending_created_at", "subscribers"):
+        if key not in reply:
+            raise bad(f"missing key {key!r}")
     count = reply.get("pending_count")
     subs = reply.get("subscribers")
     ts = reply.get("oldest_pending_created_at")
@@ -185,12 +201,18 @@ def validate_status_reply(reply: dict[str, Any]) -> dict[str, Any]:
         if ts is not None:
             raise bad("oldest_pending_created_at must be null when nothing is pending")
     else:
-        if ts is None or isinstance(ts, bool) or not isinstance(ts, (int, float)):
-            raise bad("oldest_pending_created_at must be a number when pending > 0")
-        try:
-            finite = math.isfinite(ts)
-        except OverflowError:
-            finite = False
-        if not finite:
-            raise bad("oldest_pending_created_at must be finite")
+        if not is_finite_number(ts):
+            raise bad("oldest_pending_created_at must be a finite number when pending > 0")
     return reply
+
+
+def is_finite_number(value: Any) -> bool:
+    """True for a finite int/float that is not a bool (and fits in a float)."""
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
