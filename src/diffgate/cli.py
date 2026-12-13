@@ -84,19 +84,26 @@ def _cmd_status_json() -> int:
         payload = query_status(get_socket_path())
         line = json.dumps(payload, separators=(",", ":"), allow_nan=False)
     except Exception as e:  # noqa: BLE001 - exit 1 means "internal error, no JSON"
-        print(f"diffgate status --json: internal error: {e!r}", file=sys.stderr)
+        _warn(f"diffgate status --json: internal error: {e!r}")
         return 1
     try:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
-    except OSError as e:  # e.g. BrokenPipeError when the reader went away
+    # OSError: BrokenPipeError and friends; ValueError: closed stream;
+    # AttributeError: sys.stdout is None.
+    except (OSError, ValueError, AttributeError) as e:
         _discard_stdout()
-        try:
-            print(f"diffgate status --json: cannot write output: {e!r}", file=sys.stderr)
-        except OSError:
-            pass
+        _warn(f"diffgate status --json: cannot write output: {e!r}")
         return 1
     return 0
+
+
+def _warn(message: str) -> None:
+    """Best-effort diagnostic on stderr; never raises."""
+    try:
+        print(message, file=sys.stderr)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def _discard_stdout() -> None:
@@ -111,11 +118,19 @@ def _discard_stdout() -> None:
         fd = sys.stdout.fileno()
     except (AttributeError, OSError, ValueError):
         return  # not backed by a real fd (e.g. replaced in tests); nothing to flush
-    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
     try:
         os.dup2(devnull, fd)
+    except OSError:
+        pass
     finally:
-        os.close(devnull)
+        try:
+            os.close(devnull)
+        except OSError:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
